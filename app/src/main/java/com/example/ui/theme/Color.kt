@@ -1,0 +1,51 @@
+package com.example.ui.theme
+
+import androidx.compose.ui.graphics.Color
+
+// Paper Theme (Warm ivory light)
+val PaperBackground = Color(0xFFFAF6EF)
+val PaperSurface = Color(0xFFF3ECE1)
+val PaperSurfaceVariant = Color(0xFFE9DFD0)
+val PaperInk = Color(0xFF231F1A)
+val PaperSecondaryInk = Color(0xFF645A4E)
+val PaperTerracotta = Color(0xFF9E472A)
+val PaperOnPrimary = Color(0xFFFFF8F2)
+val PaperHighlight = Color(0xFFF0DEC9)
+val PaperOutline = Color(0xFFD8CCBA)
+
+// Sepia Theme (Aged parchment warm)
+val SepiaBackground = Color(0xFFF2E6D0)
+val SepiaSurface = Color(0xFFE9DAC0)
+val SepiaSurfaceVariant = Color(0xFFDFCCA9)
+val SepiaInk = Color(0xFF3B2C1E)
+val SepiaSecondaryInk = Color(0xFF6F5A45)
+val SepiaSienna = Color(0xFF8B4513)
+val SepiaOnPrimary = Color(0xFFFFF6EA)
+val SepiaHighlight = Color(0xFFE0C9A4)
+val SepiaOutline = Color(0xFFCBB692)
+
+// Night Theme (Deep charcoal OLED-friendly dark)
+val NightBackground = Color(0xFF161412)
+val NightSurface = Color(0xFF211D19)
+val NightSurfaceVariant = Color(0xFF2C2621)
+val NightInk = Color(0xFFEAE2D3)
+val NightSecondaryInk = Color(0xFFA89D8B)
+val NightAmber = Color(0xFFD99B52)
+val NightOnPrimary = Color(0xFF1E160E)
+val NightHighlight = Color(0xFF342A1E)
+val NightOutline = Color(0xFF42382F)
+
+// Semantic Emotion / Prosody Tone Accents
+val ToneCalmLight = Color(0xFF3E6B5E)
+val ToneWarmLight = Color(0xFFA65A2E)
+val ToneTenseLight = Color(0xFF9B3A3A)
+val ToneJoyfulLight = Color(0xFFB57C1E)
+val ToneMelancholicLight = Color(0xFF4C5B7A)
+val ToneReflectiveLight = Color(0xFF6B536D)
+
+val ToneCalmDark = Color(0xFF7CB4A4)
+val ToneWarmDark = Color(0xFFE29463)
+val ToneTenseDark = Color(0xFFE07A7A)
+val ToneJoyfulDark = Color(0xFFE8BA60)
+val ToneMelancholicDark = Color(0xFF8EA1C8)
+val ToneReflectiveDark = Color(0xFFB99BBC)
