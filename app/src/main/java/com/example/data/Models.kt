@@ -5,6 +5,7 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.ai.NarrationTone
+import com.example.ai.PocketSpeedProfile
 import com.example.ui.theme.ReadingTheme
 
 enum class BookFormat(val extension: String, val label: String) {
@@ -262,6 +263,7 @@ data class ReaderPreferences(
     val kokoroVoice: KokoroVoicePersona = KokoroVoicePersona.HEART,
     val offlineNeuralEngine: OfflineNeuralEngine = OfflineNeuralEngine.KOKORO,
     val pocketVoice: PocketVoicePersona = PocketVoicePersona.BRIA,
+    val pocketSpeedProfile: PocketSpeedProfile = PocketSpeedProfile.AUTO,
     val kittenVoice: KittenVoicePersona = KittenVoicePersona.BELLA,
     val speedMultiplier: Float = 1.0f,
     val expressiveness: ExpressivenessLevel = ExpressivenessLevel.BALANCED,

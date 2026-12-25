@@ -11,6 +11,7 @@ import com.example.ai.KokoroPcmChunk
 import com.example.ai.KokoroTtsEngine
 import com.example.ai.OfflineModelRegistry
 import com.example.ai.PcmWavEncoder
+import com.example.ai.PocketSpeedProfile
 import com.example.ai.TonePolicy
 import com.example.data.ChapterAudioTrackEntity
 import com.example.data.ChapterEntity
@@ -250,6 +251,7 @@ object KokoroBookProcessor {
         offlineEngine: OfflineNeuralEngine = OfflineNeuralEngine.KOKORO,
         pocketVoice: PocketVoicePersona = PocketVoicePersona.BRIA,
         kittenVoice: KittenVoicePersona = KittenVoicePersona.BELLA,
+        pocketSpeedProfile: PocketSpeedProfile = PocketSpeedProfile.AUTO,
         isStoppedCheck: () -> Boolean,
         emit: (BookProcessingState) -> Unit
     ): BookProcessOutcome = withContext(Dispatchers.IO) {
@@ -495,7 +497,8 @@ object KokoroBookProcessor {
                                     expressiveness = expressiveness,
                                     isForeground = false,
                                     leadPadMs = 30,
-                                    tailPadMs = 70
+                                    tailPadMs = 70,
+                                    pocketSpeedProfile = pocketSpeedProfile
                                 )
                                 if (chunkRes.isFailure) {
                                     val errMsg = chunkRes.exceptionOrNull()?.localizedMessage ?: "${offlineEngine.displayName} synthesis failed."
@@ -522,6 +525,10 @@ object KokoroBookProcessor {
                                 if (!tmpPart.renameTo(partFile)) {
                                     tmpPart.copyTo(partFile, overwrite = true)
                                     tmpPart.delete()
+                                }
+                                val cooldownMs = kokoroEngine.deviceProfileFor(context).backgroundParagraphCooldownMs
+                                if (cooldownMs > 0L) {
+                                    delay(cooldownMs)
                                 }
                             }
                         }

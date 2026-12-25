@@ -13,6 +13,7 @@ import com.example.data.KokoroVoicePersona
 import com.example.data.OfflineNeuralEngine
 import com.example.data.PocketVoicePersona
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 
 /**
  * Durable WorkManager worker that processes book chapters once into compressed offline
@@ -94,6 +95,7 @@ class BookProcessingWorker(
                         offlineEngine = offlineEngine,
                         pocketVoice = pocketVoice,
                         kittenVoice = kittenVoice,
+                        pocketSpeedProfile = app.preferencesRepository.preferences.first().pocketSpeedProfile,
                         isStoppedCheck = { isStopped },
                         onProgress = emitProgress
                     )

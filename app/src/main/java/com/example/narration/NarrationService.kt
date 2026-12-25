@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -17,6 +18,7 @@ import android.media.PlaybackParams
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.Process
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -45,6 +47,7 @@ import com.example.ai.OfflineFallbackChoice
 import com.example.ai.OfflineModelRegistry
 import com.example.ai.OfflineTtsPlayer
 import com.example.ai.StitchedChapterTrack
+import com.example.ai.StreamingPcmJitterBuffer
 import com.example.ai.TonePolicy
 import com.example.data.BookEntity
 import com.example.data.ChapterAudioTrackEntity
@@ -170,16 +173,25 @@ class NarrationService : Service() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
+        val deviceProfile = kokoroEngine.deviceProfileFor(this)
+        kokoroCache.setMaxBytes(deviceProfile.prefetchCacheMaxBytes)
+        pcmPlayer.configureForProfile(
+            multiplier = deviceProfile.audioTrackBufferMultiplier,
+            minBytes = deviceProfile.audioTrackMinBufferBytes
+        )
+
         serviceScope.launch {
             prefsRepo.preferences.collect { prefs ->
                 val speedChanged = prefs.speedMultiplier != currentPrefs.speedMultiplier
                 val engineChanged = prefs.offlineNeuralEngine != currentPrefs.offlineNeuralEngine
+                val pocketSpeedChanged = prefs.pocketSpeedProfile != currentPrefs.pocketSpeedProfile
                 val voiceChanged = engineChanged ||
                     prefs.kokoroVoice != currentPrefs.kokoroVoice ||
                     prefs.pocketVoice != currentPrefs.pocketVoice ||
                     prefs.kittenVoice != currentPrefs.kittenVoice
                 val tonesChanged = prefs.enabledTones != currentPrefs.enabledTones
                 val kokoroSettingsChanged = voiceChanged ||
+                    pocketSpeedChanged ||
                     prefs.expressiveness != currentPrefs.expressiveness ||
                     speedChanged ||
                     tonesChanged
@@ -187,7 +199,10 @@ class NarrationService : Service() {
                     currentPrefs.voiceMode != VoiceMode.LOCAL_NEURAL
                 currentPrefs = prefs
                 if (speedChanged) applySpeedToActivePlayer(prefs.speedMultiplier)
-                if (prefs.voiceMode == VoiceMode.LOCAL_NEURAL && (switchedToKokoro || engineChanged || kokoroEngineWarmupNeeded())) {
+                if (prefs.voiceMode == VoiceMode.LOCAL_NEURAL &&
+                    (switchedToKokoro || engineChanged) &&
+                    deviceProfile.allowEagerModelWarmup
+                ) {
                     val warmEngine = prefs.offlineNeuralEngine
                     val warmVoice = prefs.kokoroVoice
                     serviceScope.launch(Dispatchers.Default) {
@@ -218,8 +233,26 @@ class NarrationService : Service() {
         }
     }
 
-    private fun kokoroEngineWarmupNeeded(): Boolean =
-        OfflineModelRegistry.isEngineReady(this, currentPrefs.offlineNeuralEngine)
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val deviceProfile = kokoroEngine.deviceProfileFor(this)
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                if (isPaused) {
+                    kokoroCache.clear()
+                } else {
+                    kokoroCache.trimTo(deviceProfile.prefetchCacheMaxBytes / 2)
+                }
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+                kokoroCache.trimTo(deviceProfile.prefetchCacheMaxBytes / 2)
+            }
+        }
+        kokoroEngine.onTrimMemory(level, isPlaybackPaused = isPaused)
+    }
 
     private fun isUsingKokoroNow(): Boolean {
         if (!OfflineModelRegistry.isEngineReady(this, currentPrefs.offlineNeuralEngine)) return false
@@ -785,7 +818,7 @@ class NarrationService : Service() {
             if (currentPrefs.voiceMode == VoiceMode.HYBRID_AI && System.currentTimeMillis() >= aiCooldownUntilMs) {
                 ensurePrefetchQueue(book.id, nextChapterIdx, 0, forceRestart = false)
             } else if (isUsingKokoroNow()) {
-                ensureKokoroRollingWindow(book.id, nextChapterIdx)
+                ensureKokoroRollingWindow(book.id, nextChapterIdx, isPlayingStoredTrack = true)
             }
         }
 
@@ -865,9 +898,10 @@ class NarrationService : Service() {
         }
         updateMediaSessionState(isPlayingNow = true, isBuffering = true)
 
+        val deviceProfile = kokoroEngine.deviceProfileFor(this@NarrationService)
         val sentences = KokoroSentenceSplitter.splitForFastStart(
             text = text,
-            maxChunkChars = if (engineSnapshot == OfflineNeuralEngine.POCKET) 140 else 180
+            maxChunkChars = if (engineSnapshot == OfflineNeuralEngine.POCKET) deviceProfile.sentenceMaxChunkChars else 180
         )
         if (sentences.isEmpty()) return false
 
@@ -908,7 +942,8 @@ class NarrationService : Service() {
                     prosody = prosody,
                     baseSpeed = currentPrefs.speedMultiplier,
                     expressiveness = currentPrefs.expressiveness,
-                    isForeground = true
+                    isForeground = true,
+                    pocketSpeedProfile = currentPrefs.pocketSpeedProfile
                 )
                 releaseLiveGuardOnce()
                 if (result.isFailure || isPaused) return false
@@ -950,7 +985,8 @@ class NarrationService : Service() {
                     expressiveness = currentPrefs.expressiveness,
                     isForeground = true,
                     leadPadMs = 35,
-                    tailPadMs = 55
+                    tailPadMs = 55,
+                    pocketSpeedProfile = currentPrefs.pocketSpeedProfile
                 )
                 if (firstResult.isFailure || isPaused) return@coroutineScope false
                 val firstChunk = firstResult.getOrThrow()
@@ -977,7 +1013,8 @@ class NarrationService : Service() {
                                 expressiveness = currentPrefs.expressiveness,
                                 isForeground = true,
                                 leadPadMs = 20,
-                                tailPadMs = if (isLast) 90 else 55
+                                tailPadMs = if (isLast) 90 else 55,
+                                pocketSpeedProfile = currentPrefs.pocketSpeedProfile
                             )
                             upcomingChannel.send(nextRes)
                         }
@@ -1057,21 +1094,23 @@ class NarrationService : Service() {
         onSynthesisFinished: () -> Unit
     ): Boolean = coroutineScope {
         val streamChannel = Channel<KokoroPcmChunk>(capacity = Channel.UNLIMITED)
-        val stitchedPcm = ByteArrayOutputStream()
+        val stitchedPcm = ByteArrayOutputStream(64 * 1024)
         var cachedSampleRate = 24000
         var synthSucceeded = true
 
+        val deviceProfile = kokoroEngine.deviceProfileFor(this@NarrationService)
         val speedSnapshot = currentPrefs.speedMultiplier
         val exprSnapshot = currentPrefs.expressiveness
+        val speedProfileSnapshot = currentPrefs.pocketSpeedProfile
 
         val synthJob = launch(Dispatchers.Default) {
+            var jitterBuffer: StreamingPcmJitterBuffer? = null
             try {
-                for ((idx, sentence) in sentences.withIndex()) {
+                for (sentence in sentences) {
                     if (!isActive || isPaused) {
                         synthSucceeded = false
                         break
                     }
-                    val isLast = idx == sentences.lastIndex
                     val res = kokoroEngine.synthesizeStreamingToPcmChunk(
                         context = this@NarrationService,
                         text = sentence,
@@ -1082,12 +1121,20 @@ class NarrationService : Service() {
                         prosody = prosody,
                         baseSpeed = speedSnapshot,
                         expressiveness = exprSnapshot,
-                        leadPadMs = if (idx == 0) 30 else 15,
-                        tailPadMs = if (isLast) 80 else 45,
+                        pocketSpeedProfile = speedProfileSnapshot,
                         shouldContinue = { isActive && !isPaused },
                         onPcm16Chunk = { pcmBytes, sr ->
                             if (pcmBytes.isNotEmpty() && isActive && !isPaused) {
-                                streamChannel.trySend(KokoroPcmChunk(pcmBytes, sr))
+                                cachedSampleRate = sr
+                                val jb = jitterBuffer ?: StreamingPcmJitterBuffer(
+                                    sampleRate = sr,
+                                    prebufferMs = deviceProfile.jitterPrebufferMs
+                                ).also { jitterBuffer = it }
+                                for (readyBytes in jb.offer(pcmBytes)) {
+                                    if (readyBytes.isNotEmpty()) {
+                                        streamChannel.trySend(KokoroPcmChunk(readyBytes, sr))
+                                    }
+                                }
                             }
                         }
                     )
@@ -1098,14 +1145,16 @@ class NarrationService : Service() {
                     val chunk = res.getOrThrow()
                     cachedSampleRate = chunk.sampleRate
                     stitchedPcm.write(chunk.pcm16)
-                    if (!isLast && isActive && !isPaused) {
-                        val gapSamples = (chunk.sampleRate.toLong() * 55L / 1000L).toInt().coerceAtLeast(1)
-                        val gapBytes = ByteArray(gapSamples * 2)
-                        stitchedPcm.write(gapBytes)
-                        streamChannel.trySend(KokoroPcmChunk(gapBytes, chunk.sampleRate))
-                    }
                 }
             } finally {
+                if (synthSucceeded && isActive && !isPaused) {
+                    val flushed = jitterBuffer?.drainFinal().orEmpty()
+                    for (readyBytes in flushed) {
+                        if (readyBytes.isNotEmpty()) {
+                            streamChannel.trySend(KokoroPcmChunk(readyBytes, cachedSampleRate))
+                        }
+                    }
+                }
                 streamChannel.close()
                 onSynthesisFinished()
             }
@@ -1182,6 +1231,7 @@ class NarrationService : Service() {
                     activeBook?.id == bookId &&
                     isUsingKokoroNow()
                 ) {
+                    val deviceProfile = kokoroEngine.deviceProfileFor(this@NarrationService)
                     val snapshotChapters = activeChapters
                     val planChapter = if (startChapterIndex > currentChapterIndex) startChapterIndex else currentChapterIndex
                     val planParagraph = if (startChapterIndex > currentChapterIndex) startParagraphIndex else currentParagraphIndex + 1
@@ -1189,9 +1239,9 @@ class NarrationService : Service() {
                         chapters = snapshotChapters,
                         startChapterIndex = planChapter,
                         startParagraphIndex = planParagraph,
-                        minParagraphs = 6,
-                        maxParagraphs = 12,
-                        minChars = 2_400
+                        minParagraphs = deviceProfile.prefetchMinParagraphs,
+                        maxParagraphs = deviceProfile.prefetchMaxParagraphs,
+                        minChars = deviceProfile.prefetchMinChars
                     )
                     if (targets.isEmpty()) break
 
@@ -1256,7 +1306,8 @@ class NarrationService : Service() {
                             prosody = prosody,
                             baseSpeed = currentPrefs.speedMultiplier,
                             expressiveness = currentPrefs.expressiveness,
-                            isForeground = false
+                            isForeground = false,
+                            pocketSpeedProfile = currentPrefs.pocketSpeedProfile
                         )
                         if (res.isSuccess) {
                             val chunk = res.getOrThrow()
@@ -1270,6 +1321,9 @@ class NarrationService : Service() {
                                 chunk = chunk
                             )
                             synthesizedAny = true
+                            if (deviceProfile.backgroundParagraphCooldownMs > 0L) {
+                                delay(deviceProfile.backgroundParagraphCooldownMs)
+                            }
                         }
                     }
 
@@ -1304,11 +1358,22 @@ class NarrationService : Service() {
         }
     }
 
-    private fun ensureKokoroRollingWindow(bookId: Long, anchorChapterIndex: Int) {
+    private fun ensureKokoroRollingWindow(
+        bookId: Long,
+        anchorChapterIndex: Int,
+        isPlayingStoredTrack: Boolean = false
+    ) {
         if (!currentPrefs.autoProcessWithKokoroOnImport) return
         val engineSnapshot = currentPrefs.offlineNeuralEngine
         if (!OfflineModelRegistry.isEngineReady(this, engineSnapshot)) return
         if (rollingRenderJob?.isActive == true || KokoroBookProcessor.isBookActivelyRendering(bookId)) return
+
+        val deviceProfile = kokoroEngine.deviceProfileFor(this)
+        // On <=4 GB / budget CPUs, avoid running the 3-chapter background M4A build concurrently
+        // while streaming a cold paragraph so live Pocket TTS gets full CPU & RAM headroom.
+        if (!isPaused && !isPlayingStoredTrack && !deviceProfile.allowLiveRollingChapterRender) {
+            return
+        }
 
         // While actively playing inside this foreground mediaPlayback service + wake lock, run the
         // rolling 3-chapters-ahead build directly here to escape Android background WorkManager throttling.
@@ -1317,10 +1382,13 @@ class NarrationService : Service() {
             val voiceSnapshot = currentPrefs.kokoroVoice
             val pocketSnapshot = currentPrefs.pocketVoice
             val kittenSnapshot = currentPrefs.kittenVoice
+            val speedProfileSnapshot = currentPrefs.pocketSpeedProfile
             val exprSnapshot = currentPrefs.expressiveness
             val speedSnapshot = currentPrefs.speedMultiplier
             val tonesSnapshot = currentPrefs.enabledTones
             rollingRenderJob = serviceScope.launch(Dispatchers.Default) {
+                val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
                 try {
                     BookAudioProcessor.processBookWithKokoroSuspending(
                         context = this@NarrationService,
@@ -1336,12 +1404,15 @@ class NarrationService : Service() {
                         offlineEngine = engineSnapshot,
                         pocketVoice = pocketSnapshot,
                         kittenVoice = kittenSnapshot,
+                        pocketSpeedProfile = speedProfileSnapshot,
                         isStoppedCheck = { isPaused || activeBook?.id != bookId }
                     )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
                     Log.w(TAG, "Foreground rolling ${engineSnapshot.displayName} render paused: ${t.message}")
+                } finally {
+                    if (prevPriority != null) runCatching { Process.setThreadPriority(prevPriority) }
                 }
             }
             return

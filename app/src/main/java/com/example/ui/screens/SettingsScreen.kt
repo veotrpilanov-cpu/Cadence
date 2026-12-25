@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.BorderStroke
 import com.example.ai.KokoroModelState
 import com.example.ai.NarrationTone
+import com.example.ai.PocketSpeedProfile
 import com.example.data.ExpressivenessLevel
 import com.example.data.GeminiVoicePersona
 import com.example.data.KittenVoicePersona
@@ -73,12 +74,14 @@ fun SettingsScreen(
     pocketModelState: KokoroModelState,
     kittenModelState: KokoroModelState,
     availablePocketVoices: List<PocketVoicePersona>,
+    pocketDiagnostics: String,
     onSelectTheme: (ReadingTheme) -> Unit,
     onSelectVoiceMode: (VoiceMode) -> Unit,
     onSelectGeminiVoice: (GeminiVoicePersona) -> Unit,
     onSelectOfflineEngine: (OfflineNeuralEngine) -> Unit,
     onSelectKokoroVoice: (KokoroVoicePersona) -> Unit,
     onSelectPocketVoice: (PocketVoicePersona) -> Unit,
+    onSelectPocketSpeedProfile: (PocketSpeedProfile) -> Unit,
     onSelectKittenVoice: (KittenVoicePersona) -> Unit,
     onSelectExpressiveness: (ExpressivenessLevel) -> Unit,
     onToggleTone: (NarrationTone) -> Unit,
@@ -281,6 +284,37 @@ fun SettingsScreen(
                                     modifier = Modifier.testTag("settings_kitten_voice_${persona.name.lowercase()}")
                                 )
                             }
+                        }
+                    }
+                }
+
+                if (activeEngine == OfflineNeuralEngine.POCKET) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Pocket Speed & Quality",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = extraColors.secondaryText
+                    )
+                    if (pocketDiagnostics.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Device profile: $pocketDiagnostics",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extraColors.secondaryText
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        PocketSpeedProfile.entries.forEach { profile ->
+                            FilterChip(
+                                selected = preferences.pocketSpeedProfile == profile,
+                                onClick = { onSelectPocketSpeedProfile(profile) },
+                                label = { Text("${profile.label} · ${profile.badge}") },
+                                modifier = Modifier.testTag("settings_pocket_speed_${profile.name.lowercase()}")
+                            )
                         }
                     }
                 }

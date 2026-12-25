@@ -63,6 +63,7 @@ import androidx.navigation.navArgument
 import com.example.ai.KittenModelManager
 import com.example.ai.KokoroModelManager
 import com.example.ai.KokoroModelState
+import com.example.ai.KokoroTtsEngine
 import com.example.ai.OfflineModelRegistry
 import com.example.ai.PocketModelManager
 import com.example.ai.configureAppCheck
@@ -500,12 +501,16 @@ private fun CadenceAppRoot(
                                     pocketModelState = pocketModelState,
                                     kittenModelState = kittenModelState,
                                     availablePocketVoices = availablePocketVoices,
+                                    pocketDiagnostics = remember(preferences.pocketSpeedProfile, narration.isPlaying, narration.paragraphIndex) {
+                                        KokoroTtsEngine.shared.currentPocketDiagnostics(context, preferences.pocketSpeedProfile)
+                                    },
                                     onSelectTheme = mainViewModel::setTheme,
                                     onSelectVoiceMode = mainViewModel::setVoiceMode,
                                     onSelectGeminiVoice = mainViewModel::setGeminiVoice,
                                     onSelectOfflineEngine = mainViewModel::setOfflineNeuralEngine,
                                     onSelectKokoroVoice = mainViewModel::setKokoroVoice,
                                     onSelectPocketVoice = mainViewModel::setPocketVoice,
+                                    onSelectPocketSpeedProfile = mainViewModel::setPocketSpeedProfile,
                                     onSelectKittenVoice = mainViewModel::setKittenVoice,
                                     onSelectExpressiveness = mainViewModel::setExpressiveness,
                                     onToggleTone = mainViewModel::toggleTone,

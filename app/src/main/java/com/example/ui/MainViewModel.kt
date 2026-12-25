@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.ai.NarrationTone
+import com.example.ai.PocketSpeedProfile
 import com.example.data.BookEntity
 import com.example.data.BookmarkEntity
 import com.example.data.ExpressivenessLevel
@@ -126,6 +127,7 @@ class MainViewModel(
     fun setKokoroVoice(persona: KokoroVoicePersona) = viewModelScope.launch { prefsRepo.setKokoroVoice(persona) }
     fun setOfflineNeuralEngine(engine: OfflineNeuralEngine) = viewModelScope.launch { prefsRepo.setOfflineNeuralEngine(engine) }
     fun setPocketVoice(persona: PocketVoicePersona) = viewModelScope.launch { prefsRepo.setPocketVoice(persona) }
+    fun setPocketSpeedProfile(profile: PocketSpeedProfile) = viewModelScope.launch { prefsRepo.setPocketSpeedProfile(profile) }
     fun setKittenVoice(persona: KittenVoicePersona) = viewModelScope.launch { prefsRepo.setKittenVoice(persona) }
     fun setSpeed(speed: Float) = viewModelScope.launch { prefsRepo.setSpeed(speed) }
     fun setExpressiveness(level: ExpressivenessLevel) = viewModelScope.launch { prefsRepo.setExpressiveness(level) }

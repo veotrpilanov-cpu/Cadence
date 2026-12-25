@@ -167,7 +167,11 @@ class OfflineTtsModelPacksTest {
 
     @Test
     fun optimalThreadsForAllEngines_stayWithinBigCoreBudget() {
-        for (engine in OfflineNeuralEngine.entries) {
+        assertEquals(2, KokoroTtsEngine.computeOptimalThreadsFor(OfflineNeuralEngine.POCKET, 2))
+        assertEquals(2, KokoroTtsEngine.computeOptimalThreadsFor(OfflineNeuralEngine.POCKET, 4))
+        assertEquals(3, KokoroTtsEngine.computeOptimalThreadsFor(OfflineNeuralEngine.POCKET, 8))
+
+        for (engine in listOf(OfflineNeuralEngine.KOKORO, OfflineNeuralEngine.KITTEN)) {
             assertEquals(2, KokoroTtsEngine.computeOptimalThreadsFor(engine, 2))
             assertEquals(3, KokoroTtsEngine.computeOptimalThreadsFor(engine, 4))
             assertEquals(4, KokoroTtsEngine.computeOptimalThreadsFor(engine, 8))

@@ -25,6 +25,21 @@ class GaplessPcmPlayer {
     private var audioTrack: AudioTrack? = null
     private var currentSampleRate = 0
     private var currentVolume = 1.0f
+    private var bufferMultiplier = 6
+    private var minBufferBytes = 48 * 1024
+    private var lastLoggedUnderruns = 0
+
+    fun configureForProfile(multiplier: Int, minBytes: Int) {
+        synchronized(lock) {
+            val safeMult = multiplier.coerceIn(4, 12)
+            val safeMin = minBytes.coerceIn(16 * 1024, 128 * 1024)
+            if (bufferMultiplier != safeMult || minBufferBytes != safeMin) {
+                bufferMultiplier = safeMult
+                minBufferBytes = safeMin
+                // Recreate lazily on next playback so active audio isn't interrupted.
+            }
+        }
+    }
 
     suspend fun playChunk(chunk: KokoroPcmChunk): Boolean = withContext(Dispatchers.IO) {
         val data = chunk.pcm16
@@ -61,6 +76,13 @@ class GaplessPcmPlayer {
                     return@withContext false
                 }
                 offset += written
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val underruns = runCatching { track.underrunCount }.getOrDefault(lastLoggedUnderruns)
+                if (underruns > lastLoggedUnderruns) {
+                    Log.w(PCM_PLAYER_TAG, "AudioTrack underrun count increased: $lastLoggedUnderruns -> $underruns")
+                    lastLoggedUnderruns = underruns
+                }
             }
             true
         } catch (e: CancellationException) {
@@ -106,6 +128,7 @@ class GaplessPcmPlayer {
             val track = audioTrack
             audioTrack = null
             currentSampleRate = 0
+            lastLoggedUnderruns = 0
             if (track != null) {
                 runCatching {
                     if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
@@ -133,8 +156,8 @@ class GaplessPcmPlayer {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
-        // Use a generous 6x buffer (~1.0s headroom at 24 kHz mono PCM16) to absorb CPU spikes smoothly.
-        val bufferSize = (minBuf * 6).coerceAtLeast(48 * 1024)
+        // Adaptive deep buffer (~1.0s-1.4s at 24 kHz mono PCM16) cushions low-end CPU jitter.
+        val bufferSize = (minBuf * bufferMultiplier).coerceAtLeast(minBufferBytes)
 
         val attributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -168,6 +191,7 @@ class GaplessPcmPlayer {
             "AudioTrack failed to initialize for sampleRate=$sampleRate"
         }
         runCatching { created.setVolume(currentVolume) }
+        lastLoggedUnderruns = 0
         audioTrack = created
         currentSampleRate = sampleRate
         created

@@ -16,6 +16,7 @@ import com.example.ai.GeminiAiSupport
 import com.example.ai.GeminiProsodyEngine
 import com.example.ai.HeuristicProsodyAnalyzer
 import com.example.ai.NarrationTone
+import com.example.ai.PocketSpeedProfile
 import com.example.ai.TTS_CHUNK_FIRST_TIMEOUT_MS
 import com.example.ai.TTS_CHUNK_RETRY_TIMEOUT_MS
 import com.example.ai.TonePolicy
@@ -227,6 +228,7 @@ object BookAudioProcessor {
         offlineEngine: OfflineNeuralEngine = OfflineNeuralEngine.KOKORO,
         pocketVoice: PocketVoicePersona = PocketVoicePersona.BRIA,
         kittenVoice: KittenVoicePersona = KittenVoicePersona.BELLA,
+        pocketSpeedProfile: PocketSpeedProfile = PocketSpeedProfile.AUTO,
         isStoppedCheck: () -> Boolean = { false },
         onProgress: (BookProcessingState) -> Unit = {}
     ): BookProcessOutcome = KokoroBookProcessor.processBookWithKokoro(
@@ -243,6 +245,7 @@ object BookAudioProcessor {
         offlineEngine = offlineEngine,
         pocketVoice = pocketVoice,
         kittenVoice = kittenVoice,
+        pocketSpeedProfile = pocketSpeedProfile,
         isStoppedCheck = isStoppedCheck,
         emit = { state ->
             updateState(bookId, state)

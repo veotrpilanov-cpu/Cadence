@@ -1,6 +1,8 @@
 package com.example.ai
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.os.Process
 import android.util.Log
 import com.example.data.ExpressivenessLevel
 import com.example.data.KittenVoicePersona
@@ -21,9 +23,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "KokoroTtsEngine"
@@ -90,18 +91,11 @@ class KokoroTtsEngine {
         }
 
         /**
-         * Converts normalized float PCM samples (-1.0f..1.0f) into little-endian signed 16-bit PCM.
+         * Converts normalized float PCM samples (-1.0f..1.0f) into little-endian signed 16-bit PCM
+         * without allocating intermediate ByteBuffer wrappers.
          */
-        fun floatSamplesToPcm16(samples: FloatArray): ByteArray {
-            val out = ByteArray(samples.size * 2)
-            val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
-            for (s in samples) {
-                val clamped = s.coerceIn(-1.0f, 1.0f)
-                val pcmVal = (clamped * 32767.0f).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                buf.putShort(pcmVal.toShort())
-            }
-            return out
-        }
+        fun floatSamplesToPcm16(samples: FloatArray): ByteArray =
+            StreamingPcmJitterBuffer.encodeFloatToPcm16(samples)
 
         fun computeEffectiveSpeed(
             prosody: ProsodySegmentEntity?,
@@ -116,7 +110,7 @@ class KokoroTtsEngine {
 
         /**
          * Avoids spanning ONNX Runtime barrier-synced threads onto slow LITTLE cores on
-         * big.LITTLE ARM64 phones, where 6+ threads often run 2-3x slower than 3-4 threads.
+         * big.LITTLE ARM64 phones, where 6+ threads often run 2-3x slower than 2-4 threads.
          */
         fun computeOptimalThreads(availableCores: Int): Int = when {
             availableCores >= 6 -> 4
@@ -125,30 +119,99 @@ class KokoroTtsEngine {
         }
 
         /**
-         * Kitten Nano is tiny (~15M) and scales well on 2-4 threads; Pocket TTS uses flow-matching
-         * continuous frames where keeping 3-4 big/perf threads avoids barrier thrash.
+         * Keeps Pocket TTS off slow LITTLE cores on budget/4 GB phones (2 threads) and uses
+         * up to 3 threads on higher-spec 6+ core devices.
          */
-        fun computeOptimalThreadsFor(engine: OfflineNeuralEngine, availableCores: Int): Int = when (engine) {
-            OfflineNeuralEngine.KITTEN -> computeOptimalThreads(availableCores).coerceAtMost(4)
-            OfflineNeuralEngine.POCKET -> computeOptimalThreads(availableCores)
-            OfflineNeuralEngine.KOKORO -> computeOptimalThreads(availableCores)
+        fun computeOptimalThreadsFor(
+            engine: OfflineNeuralEngine,
+            availableCores: Int,
+            deviceProfile: DevicePerformanceProfile? = null
+        ): Int = when (engine) {
+            OfflineNeuralEngine.POCKET -> deviceProfile?.pocketThreads ?: if (availableCores >= 6) 3 else 2
+            OfflineNeuralEngine.KITTEN -> computeOptimalThreads(availableCores).coerceAtMost(
+                if (deviceProfile?.tier == DevicePerformanceTier.LOW_SPEC) 2 else 4
+            )
+            OfflineNeuralEngine.KOKORO -> computeOptimalThreads(availableCores).coerceAtMost(
+                if (deviceProfile?.tier == DevicePerformanceTier.LOW_SPEC) 3 else 4
+            )
         }
+
+        private const val MAX_REF_WAVE_CACHE_ENTRIES = 2
     }
 
     private val mutex = Mutex()
     private val foregroundWaiting = AtomicInteger(0)
     private val liveParagraphActive = AtomicInteger(0)
     private val livePrefetchWaiting = AtomicInteger(0)
+    private val rtfController = AdaptivePocketRtfController()
+
+    @Volatile
+    private var cachedDeviceProfile: DevicePerformanceProfile? = null
 
     @Volatile
     var lastErrorMessage: String? = null
+        private set
+
+    @Volatile
+    var lastActivePocketSteps: Int = POCKET_DEFAULT_NUM_STEPS
         private set
 
     private var offlineTts: OfflineTts? = null
     private var loadedEngine: OfflineNeuralEngine? = null
     private var loadedModelPath: String? = null
     private var loadedLexiconKey: String? = null
-    private val pocketRefWaveCache = mutableMapOf<String, WaveData>()
+    private var loadedThreads: Int = 0
+    private var loadedVoiceCacheCapacity: Int = 0
+    private val pocketRefWaveCache = LinkedHashMap<String, WaveData>(4, 0.75f, true)
+
+    fun deviceProfileFor(context: Context): DevicePerformanceProfile {
+        cachedDeviceProfile?.let { return it }
+        return DevicePerformanceProfile.detect(context).also { detected ->
+            cachedDeviceProfile = detected
+            Log.i(
+                TAG,
+                "Detected ${detected.tier.label} device profile: threads=${detected.pocketThreads}, " +
+                    "steps=${detected.pocketInitialNumSteps}, refMax=${detected.pocketMaxRefAudioSeconds}s, " +
+                    "cache=${detected.prefetchCacheMaxBytes / (1024 * 1024)}MB"
+            )
+        }
+    }
+
+    fun currentPocketRtf(): Float? = rtfController.currentSmoothedRtf()
+
+    fun currentPocketDiagnostics(context: Context, profile: PocketSpeedProfile): String {
+        val device = deviceProfileFor(context)
+        val steps = rtfController.resolveSteps(profile, device, isForeground = true)
+        val rtfText = rtfController.currentSmoothedRtf()?.let { " · RTF ${"%.2f".format(it)}" } ?: ""
+        return "${device.tier.label} · ${device.pocketThreads} threads · $steps ${if (steps == 1) "step" else "steps"}$rtfText"
+    }
+
+    /**
+     * Releases caches/native weights safely under OS memory pressure (vital on <=4 GB RAM phones).
+     */
+    @Suppress("DEPRECATION")
+    fun onTrimMemory(level: Int, isPlaybackPaused: Boolean) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            synchronized(pocketRefWaveCache) {
+                pocketRefWaveCache.clear()
+            }
+        }
+        if (isPlaybackPaused && (
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                    level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+                )
+        ) {
+            if (mutex.tryLock()) {
+                try {
+                    Log.i(TAG, "Releasing idle OfflineTts on memory trim level=$level")
+                    release()
+                } finally {
+                    mutex.unlock()
+                }
+            }
+        }
+    }
 
     val hasForegroundWaiter: Boolean
         get() = foregroundWaiting.get() > 0 || liveParagraphActive.get() > 0
@@ -179,10 +242,12 @@ class KokoroTtsEngine {
         engine: OfflineNeuralEngine = OfflineNeuralEngine.KOKORO,
         kokoroVoice: KokoroVoicePersona = KokoroVoicePersona.HEART
     ) = withContext(Dispatchers.Default) {
+        val deviceProfile = deviceProfileFor(context)
+        if (!deviceProfile.allowEagerModelWarmup) return@withContext
         val dir = OfflineModelRegistry.modelDirFor(context, engine)
         if (!OfflineModelRegistry.isEngineReady(context, engine)) return@withContext
         mutex.withLock {
-            runCatching { getOrInitLocked(engine, dir, isBritish = kokoroVoice.isBritish) }
+            runCatching { getOrInitLocked(engine, dir, isBritish = kokoroVoice.isBritish, deviceProfile = deviceProfile) }
                 .onFailure { Log.w(TAG, "${engine.displayName} warm-up skipped: ${it.message}") }
         }
     }
@@ -254,7 +319,8 @@ class KokoroTtsEngine {
         expressiveness: ExpressivenessLevel,
         isForeground: Boolean = true,
         leadPadMs: Int = 35,
-        tailPadMs: Int = 90
+        tailPadMs: Int = 90,
+        pocketSpeedProfile: PocketSpeedProfile = PocketSpeedProfile.AUTO
     ): Result<KokoroPcmChunk> = withContext(Dispatchers.Default) {
         val cleanText = text.trim()
         if (cleanText.isEmpty()) {
@@ -266,13 +332,26 @@ class KokoroTtsEngine {
         val dir = ensureEngineReadyOrUpgrade(context, engine).getOrElse {
             return@withContext Result.failure(it)
         }
+        val deviceProfile = deviceProfileFor(context)
 
         if (isForeground) foregroundWaiting.incrementAndGet()
+        val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+        runCatching {
+            Process.setThreadPriority(
+                if (isForeground) Process.THREAD_PRIORITY_MORE_FAVORABLE else Process.THREAD_PRIORITY_BACKGROUND
+            )
+        }
         try {
             mutex.withLock {
                 try {
-                    val tts = getOrInitLocked(engine, dir, isBritish = kokoroVoice.isBritish)
+                    val tts = getOrInitLocked(engine, dir, isBritish = kokoroVoice.isBritish, deviceProfile = deviceProfile)
                     val effectiveSpeed = computeEffectiveSpeed(prosody, baseSpeed, expressiveness)
+                    val pocketSteps = if (engine == OfflineNeuralEngine.POCKET) {
+                        rtfController.resolveSteps(pocketSpeedProfile, deviceProfile, isForeground)
+                            .also { lastActivePocketSteps = it }
+                    } else {
+                        0
+                    }
 
                     val startNs = System.nanoTime()
                     val audio = when (engine) {
@@ -287,11 +366,16 @@ class KokoroTtsEngine {
                             speed = effectiveSpeed
                         )
                         OfflineNeuralEngine.POCKET -> {
-                            val genConfig = buildPocketGenConfigLocked(dir, pocketVoice, effectiveSpeed)
-                                .getOrElse {
-                                    lastErrorMessage = it.message
-                                    return@withLock Result.failure(it)
-                                }
+                            val genConfig = buildPocketGenConfigLocked(
+                                dir = dir,
+                                pocketVoice = pocketVoice,
+                                effectiveSpeed = effectiveSpeed,
+                                numSteps = pocketSteps,
+                                maxRefSeconds = deviceProfile.pocketMaxRefAudioSeconds
+                            ).getOrElse {
+                                lastErrorMessage = it.message
+                                return@withLock Result.failure(it)
+                            }
                             tts.generateWithConfig(
                                 text = cleanText,
                                 config = genConfig
@@ -310,9 +394,13 @@ class KokoroTtsEngine {
                     val audioMs = (rawSamples.size.toLong() * 1000L) / sampleRate
                     if (audioMs > 0L) {
                         val rtf = elapsedMs.toFloat() / audioMs.toFloat()
+                        if (engine == OfflineNeuralEngine.POCKET && pocketSpeedProfile == PocketSpeedProfile.AUTO) {
+                            rtfController.recordMeasurement(elapsedMs, audioMs, deviceProfile)
+                        }
                         Log.d(
                             TAG,
-                            "${engine.name} synth ${cleanText.length}ch -> ${audioMs}ms audio in ${elapsedMs}ms (RTF=${"%.2f".format(rtf)}, fg=$isForeground)"
+                            "${engine.name} synth ${cleanText.length}ch -> ${audioMs}ms in ${elapsedMs}ms " +
+                                "(RTF=${"%.2f".format(rtf)}, steps=$pocketSteps, tier=${deviceProfile.tier.name}, fg=$isForeground)"
                         )
                     }
                     val pcm16 = KokoroPcmProcessor.processAndEncodePcm16(
@@ -335,14 +423,15 @@ class KokoroTtsEngine {
                 }
             }
         } finally {
+            if (prevPriority != null) runCatching { Process.setThreadPriority(prevPriority) }
             if (isForeground) foregroundWaiting.decrementAndGet()
         }
     }
 
     /**
-     * Synthesizes [text] while invoking [onPcm16Chunk] incrementally as sherpa-onnx emits
-     * audio frames, cutting Time-To-First-Audio dramatically on Pocket TTS and allowing
-     * mid-sentence cancellation when [shouldContinue] returns false.
+     * Single-pass low-memory streaming synthesis: encodes each emitted float frame directly to
+     * PCM16 once (no duplicate FloatArray buffering), forwards it immediately to [onPcm16Chunk],
+     * and applies in-place micro-fades before returning the cacheable chunk.
      */
     suspend fun synthesizeStreamingToPcmChunk(
         context: Context,
@@ -354,8 +443,7 @@ class KokoroTtsEngine {
         prosody: ProsodySegmentEntity?,
         baseSpeed: Float,
         expressiveness: ExpressivenessLevel,
-        leadPadMs: Int = 35,
-        tailPadMs: Int = 70,
+        pocketSpeedProfile: PocketSpeedProfile = PocketSpeedProfile.AUTO,
         shouldContinue: () -> Boolean,
         onPcm16Chunk: (ByteArray, Int) -> Unit
     ): Result<KokoroPcmChunk> = withContext(Dispatchers.Default) {
@@ -369,20 +457,31 @@ class KokoroTtsEngine {
         val dir = ensureEngineReadyOrUpgrade(context, engine).getOrElse {
             return@withContext Result.failure(it)
         }
+        val deviceProfile = deviceProfileFor(context)
 
         foregroundWaiting.incrementAndGet()
+        val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE) }
         try {
             mutex.withLock {
                 try {
                     if (!shouldContinue()) {
                         return@withLock Result.failure(IllegalStateException("Synthesis cancelled."))
                     }
-                    val tts = getOrInitLocked(engine, dir, isBritish = kokoroVoice.isBritish)
+                    val tts = getOrInitLocked(engine, dir, isBritish = kokoroVoice.isBritish, deviceProfile = deviceProfile)
                     val effectiveSpeed = computeEffectiveSpeed(prosody, baseSpeed, expressiveness)
                     val fallbackSampleRate = runCatching { tts.sampleRate() }.getOrNull()
                         ?.takeIf { it in 8000..48000 } ?: 24000
+                    val pocketSteps = if (engine == OfflineNeuralEngine.POCKET) {
+                        rtfController.resolveSteps(pocketSpeedProfile, deviceProfile, isForeground = true)
+                            .also { lastActivePocketSteps = it }
+                    } else {
+                        0
+                    }
 
-                    val streamedParts = mutableListOf<FloatArray>()
+                    // Pre-size for ~1.5-2s of 24 kHz mono PCM16 to avoid repeated doubling copies on 4 GB RAM.
+                    val pcmAccum = ByteArrayOutputStream((cleanText.length * 900).coerceIn(32 * 1024, 160 * 1024))
+                    var totalSamplesEmitted = 0L
                     var aborted = false
                     var firstChunkMs = -1L
                     val startNs = System.nanoTime()
@@ -396,8 +495,10 @@ class KokoroTtsEngine {
                                 if (firstChunkMs < 0L) {
                                     firstChunkMs = (System.nanoTime() - startNs) / 1_000_000L
                                 }
-                                streamedParts.add(chunkSamples)
-                                onPcm16Chunk(floatSamplesToPcm16(chunkSamples), fallbackSampleRate)
+                                val encoded = StreamingPcmJitterBuffer.encodeFloatToPcm16(chunkSamples)
+                                pcmAccum.write(encoded)
+                                totalSamplesEmitted += chunkSamples.size
+                                onPcm16Chunk(encoded, fallbackSampleRate)
                             }
                             1
                         }
@@ -405,11 +506,16 @@ class KokoroTtsEngine {
 
                     val audio = when (engine) {
                         OfflineNeuralEngine.POCKET -> {
-                            val genConfig = buildPocketGenConfigLocked(dir, pocketVoice, effectiveSpeed)
-                                .getOrElse {
-                                    lastErrorMessage = it.message
-                                    return@withLock Result.failure(it)
-                                }
+                            val genConfig = buildPocketGenConfigLocked(
+                                dir = dir,
+                                pocketVoice = pocketVoice,
+                                effectiveSpeed = effectiveSpeed,
+                                numSteps = pocketSteps,
+                                maxRefSeconds = deviceProfile.pocketMaxRefAudioSeconds
+                            ).getOrElse {
+                                lastErrorMessage = it.message
+                                return@withLock Result.failure(it)
+                            }
                             tts.generateWithConfigAndCallback(
                                 text = cleanText,
                                 config = genConfig,
@@ -435,45 +541,45 @@ class KokoroTtsEngine {
                     }
 
                     val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-                    val rawSamples = if (audio.samples.isNotEmpty()) {
-                        audio.samples
-                    } else {
-                        val totalLen = streamedParts.sumOf { it.size }
-                        FloatArray(totalLen).also { out ->
-                            var pos = 0
-                            for (part in streamedParts) {
-                                part.copyInto(out, pos)
-                                pos += part.size
-                            }
+                    val sampleRate = audio.sampleRate.takeIf { it in 8000..48000 } ?: fallbackSampleRate
+                    val finalPcm = if (pcmAccum.size() > 0) {
+                        pcmAccum.toByteArray().also { bytes ->
+                            StreamingPcmJitterBuffer.applyMicroFadesInPlace(bytes, sampleRate, fadeMs = 8)
                         }
-                    }
-                    if (rawSamples.isEmpty()) {
+                    } else if (audio.samples.isNotEmpty()) {
+                        totalSamplesEmitted = audio.samples.size.toLong()
+                        KokoroPcmProcessor.processAndEncodePcm16(
+                            samples = audio.samples,
+                            sampleRate = sampleRate,
+                            leadPadMs = 25,
+                            tailPadMs = 45
+                        )
+                    } else {
                         val err = IllegalStateException("${engine.displayName} returned empty audio.")
                         lastErrorMessage = err.message
                         return@withLock Result.failure(err)
                     }
-                    val sampleRate = audio.sampleRate.takeIf { it in 8000..48000 } ?: fallbackSampleRate
-                    val audioMs = (rawSamples.size.toLong() * 1000L) / sampleRate
-                    if (audioMs > 0L) {
-                        val rtf = elapsedMs.toFloat() / audioMs.toFloat()
-                        Log.d(
-                            TAG,
-                            "${engine.name} stream ${cleanText.length}ch -> ${audioMs}ms audio in ${elapsedMs}ms (TTFA=${firstChunkMs}ms, RTF=${"%.2f".format(rtf)})"
-                        )
-                    }
-                    val pcm16 = KokoroPcmProcessor.processAndEncodePcm16(
-                        samples = rawSamples,
-                        sampleRate = sampleRate,
-                        leadPadMs = leadPadMs,
-                        tailPadMs = tailPadMs
-                    )
-                    if (pcm16.isEmpty()) {
+
+                    if (finalPcm.isEmpty()) {
                         val err = IllegalStateException("${engine.displayName} returned silent audio.")
                         lastErrorMessage = err.message
                         return@withLock Result.failure(err)
                     }
+
+                    val audioMs = ((totalSamplesEmitted.coerceAtLeast((finalPcm.size / 2).toLong())) * 1_000L) / sampleRate
+                    if (audioMs > 0L) {
+                        val rtf = elapsedMs.toFloat() / audioMs.toFloat()
+                        if (engine == OfflineNeuralEngine.POCKET && pocketSpeedProfile == PocketSpeedProfile.AUTO) {
+                            rtfController.recordMeasurement(elapsedMs, audioMs, deviceProfile)
+                        }
+                        Log.d(
+                            TAG,
+                            "${engine.name} stream ${cleanText.length}ch -> ${audioMs}ms in ${elapsedMs}ms " +
+                                "(TTFA=${firstChunkMs}ms, RTF=${"%.2f".format(rtf)}, steps=$pocketSteps, tier=${deviceProfile.tier.name})"
+                        )
+                    }
                     lastErrorMessage = null
-                    Result.success(KokoroPcmChunk(pcm16 = pcm16, sampleRate = sampleRate))
+                    Result.success(KokoroPcmChunk(pcm16 = finalPcm, sampleRate = sampleRate))
                 } catch (e: Throwable) {
                     lastErrorMessage = e.localizedMessage?.take(160) ?: "${engine.displayName} synthesis failed."
                     Log.e(TAG, "${engine.displayName} streaming synthesis failed", e)
@@ -481,6 +587,7 @@ class KokoroTtsEngine {
                 }
             }
         } finally {
+            if (prevPriority != null) runCatching { Process.setThreadPriority(prevPriority) }
             foregroundWaiting.decrementAndGet()
         }
     }
@@ -507,43 +614,53 @@ class KokoroTtsEngine {
     private fun buildPocketGenConfigLocked(
         dir: File,
         pocketVoice: PocketVoicePersona,
-        effectiveSpeed: Float
+        effectiveSpeed: Float,
+        numSteps: Int,
+        maxRefSeconds: Float
     ): Result<GenerationConfig> {
         val refWav = PocketModelSpec.resolveReferenceWav(dir, pocketVoice)
             ?: return Result.failure(IllegalStateException("Pocket TTS reference voice clip is missing."))
-        val waveData = loadPocketRefWaveLocked(refWav)
+        val waveData = loadPocketRefWaveLocked(refWav, maxRefSeconds)
             ?: return Result.failure(IllegalStateException("Failed to read Pocket TTS reference clip."))
         return Result.success(
             GenerationConfig(
-                silenceScale = 0.2f,
+                silenceScale = 0.1f,
                 speed = effectiveSpeed,
                 sid = 0,
                 referenceAudio = waveData.samples,
                 referenceSampleRate = waveData.sampleRate,
-                numSteps = POCKET_DEFAULT_NUM_STEPS,
-                extra = mapOf("max_reference_audio_len" to POCKET_MAX_REF_AUDIO_SECONDS.toString())
+                numSteps = numSteps.coerceIn(1, 5),
+                extra = mapOf("max_reference_audio_len" to maxRefSeconds.toString())
             )
         )
     }
 
-    private fun loadPocketRefWaveLocked(wavFile: File): WaveData? {
-        val key = wavFile.canonicalPath
-        pocketRefWaveCache[key]?.let { return it }
-        val loaded = runCatching { WaveReader.readWave(key) }
-            .onFailure { Log.e(TAG, "WaveReader failed for $key", it) }
+    private fun loadPocketRefWaveLocked(wavFile: File, maxRefSeconds: Float): WaveData? {
+        val key = "${wavFile.canonicalPath}@${maxRefSeconds}"
+        synchronized(pocketRefWaveCache) {
+            pocketRefWaveCache[key]?.let { return it }
+        }
+        val loaded = runCatching { WaveReader.readWave(wavFile.canonicalPath) }
+            .onFailure { Log.e(TAG, "WaveReader failed for ${wavFile.canonicalPath}", it) }
             .getOrNull()
         if (loaded != null && loaded.samples.isNotEmpty() && loaded.sampleRate > 0) {
             val trimmed = trimReferenceAudio(
                 samples = loaded.samples,
                 sampleRate = loaded.sampleRate,
-                maxSeconds = POCKET_MAX_REF_AUDIO_SECONDS
+                maxSeconds = maxRefSeconds
             )
             val cached = if (trimmed.size == loaded.samples.size) {
                 loaded
             } else {
                 WaveData(trimmed, loaded.sampleRate)
             }
-            pocketRefWaveCache[key] = cached
+            synchronized(pocketRefWaveCache) {
+                pocketRefWaveCache[key] = cached
+                while (pocketRefWaveCache.size > MAX_REF_WAVE_CACHE_ENTRIES) {
+                    val eldestKey = pocketRefWaveCache.keys.firstOrNull() ?: break
+                    pocketRefWaveCache.remove(eldestKey)
+                }
+            }
             return cached
         }
         return null
@@ -571,7 +688,8 @@ class KokoroTtsEngine {
     private fun getOrInitLocked(
         engine: OfflineNeuralEngine,
         modelDir: File,
-        isBritish: Boolean
+        isBritish: Boolean,
+        deviceProfile: DevicePerformanceProfile
     ): OfflineTts {
         val modelKeyPath = when (engine) {
             OfflineNeuralEngine.KOKORO -> File(modelDir, "model.int8.onnx").absolutePath
@@ -583,22 +701,35 @@ class KokoroTtsEngine {
         } else {
             "default"
         }
+        val optimalThreads = computeOptimalThreadsFor(
+            engine = engine,
+            availableCores = Runtime.getRuntime().availableProcessors(),
+            deviceProfile = deviceProfile
+        )
+        val voiceCacheCapacity = if (engine == OfflineNeuralEngine.POCKET) {
+            deviceProfile.pocketVoiceCacheCapacity
+        } else {
+            0
+        }
 
         val existing = offlineTts
         if (existing != null &&
             loadedEngine == engine &&
             loadedModelPath == modelKeyPath &&
-            loadedLexiconKey == lexiconKey
+            loadedLexiconKey == lexiconKey &&
+            loadedThreads == optimalThreads &&
+            loadedVoiceCacheCapacity == voiceCacheCapacity
         ) {
             return existing
         }
 
         runCatching { existing?.release() }
         if (loadedEngine != engine) {
-            pocketRefWaveCache.clear()
+            synchronized(pocketRefWaveCache) {
+                pocketRefWaveCache.clear()
+            }
         }
 
-        val optimalThreads = computeOptimalThreadsFor(engine, Runtime.getRuntime().availableProcessors())
         val modelConfig = when (engine) {
             OfflineNeuralEngine.KOKORO -> OfflineTtsModelConfig(
                 kokoro = OfflineTtsKokoroModelConfig(
@@ -637,7 +768,7 @@ class KokoroTtsEngine {
                     textConditioner = File(modelDir, "text_conditioner.onnx").absolutePath,
                     vocabJson = File(modelDir, "vocab.json").absolutePath,
                     tokenScoresJson = File(modelDir, "token_scores.json").absolutePath,
-                    voiceEmbeddingCacheCapacity = 8
+                    voiceEmbeddingCacheCapacity = voiceCacheCapacity
                 ),
                 numThreads = optimalThreads,
                 debug = false,
@@ -648,14 +779,20 @@ class KokoroTtsEngine {
         val ttsConfig = OfflineTtsConfig(
             model = modelConfig,
             maxNumSentences = if (engine == OfflineNeuralEngine.POCKET) 1 else 4,
-            silenceScale = 0.2f
+            silenceScale = if (engine == OfflineNeuralEngine.POCKET) 0.1f else 0.2f
         )
-        Log.i(TAG, "Initialized ${engine.displayName} OfflineTts (lexicon=$lexiconKey, threads=$optimalThreads)")
+        Log.i(
+            TAG,
+            "Initialized ${engine.displayName} OfflineTts (lexicon=$lexiconKey, threads=$optimalThreads, " +
+                "voiceCache=$voiceCacheCapacity, tier=${deviceProfile.tier.name})"
+        )
         val created = OfflineTts(assetManager = null, config = ttsConfig)
         offlineTts = created
         loadedEngine = engine
         loadedModelPath = modelKeyPath
         loadedLexiconKey = lexiconKey
+        loadedThreads = optimalThreads
+        loadedVoiceCacheCapacity = voiceCacheCapacity
         return created
     }
 
@@ -671,6 +808,10 @@ class KokoroTtsEngine {
         loadedEngine = null
         loadedModelPath = null
         loadedLexiconKey = null
-        pocketRefWaveCache.clear()
+        loadedThreads = 0
+        loadedVoiceCacheCapacity = 0
+        synchronized(pocketRefWaveCache) {
+            pocketRefWaveCache.clear()
+        }
     }
 }

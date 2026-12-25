@@ -63,15 +63,27 @@ data class KokoroCacheKey(
  * At 24 kHz mono 16-bit (~48 KB/s), 24 MB holds ~8 minutes of instant, zero-disk-IO narration.
  */
 class KokoroPrefetchCache(
-    private val maxBytes: Long = DEFAULT_MAX_BYTES
+    maxBytes: Long = DEFAULT_MAX_BYTES
 ) {
     companion object {
-        const val DEFAULT_MAX_BYTES = 24L * 1024L * 1024L
+        const val DEFAULT_MAX_BYTES = 20L * 1024L * 1024L
     }
 
     private val lock = Any()
     private val entries = LinkedHashMap<KokoroCacheKey, KokoroPcmChunk>(16, 0.75f, true)
+    private var maxBytesLimit = maxBytes.coerceAtLeast(1L)
     private var totalBytes = 0L
+
+    fun maxBytes(): Long = synchronized(lock) { maxBytesLimit }
+
+    fun setMaxBytes(newMaxBytes: Long) = synchronized(lock) {
+        maxBytesLimit = newMaxBytes.coerceAtLeast(1L)
+        evictToLocked(maxBytesLimit)
+    }
+
+    fun trimTo(targetMaxBytes: Long) = synchronized(lock) {
+        evictToLocked(targetMaxBytes.coerceAtLeast(0L))
+    }
 
     fun get(key: KokoroCacheKey): KokoroPcmChunk? = synchronized(lock) {
         entries[key]
@@ -83,19 +95,23 @@ class KokoroPrefetchCache(
 
     fun put(key: KokoroCacheKey, chunk: KokoroPcmChunk) {
         val bytes = chunk.sizeBytes.toLong()
-        if (bytes <= 0L || bytes > maxBytes) return
         synchronized(lock) {
+            if (bytes <= 0L || bytes > maxBytesLimit) return
             val previous = entries.put(key, chunk)
             if (previous != null) {
                 totalBytes -= previous.sizeBytes.toLong()
             }
             totalBytes += bytes
-            val iterator = entries.entries.iterator()
-            while (totalBytes > maxBytes && iterator.hasNext()) {
-                val eldest = iterator.next()
-                totalBytes -= eldest.value.sizeBytes.toLong()
-                iterator.remove()
-            }
+            evictToLocked(maxBytesLimit)
+        }
+    }
+
+    private fun evictToLocked(limitBytes: Long) {
+        val iterator = entries.entries.iterator()
+        while (totalBytes > limitBytes && iterator.hasNext()) {
+            val eldest = iterator.next()
+            totalBytes -= eldest.value.sizeBytes.toLong()
+            iterator.remove()
         }
     }
 

@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ai.NarrationTone
+import com.example.ai.PocketSpeedProfile
 import com.example.ai.TonePolicy
 import com.example.ui.theme.ReadingTheme
 import kotlinx.coroutines.flow.Flow
@@ -27,6 +28,7 @@ class PreferencesRepository(private val context: Context) {
         val KOKORO_VOICE = stringPreferencesKey("kokoro_voice")
         val OFFLINE_NEURAL_ENGINE = stringPreferencesKey("offline_neural_engine")
         val POCKET_VOICE = stringPreferencesKey("pocket_voice")
+        val POCKET_SPEED_PROFILE = stringPreferencesKey("pocket_speed_profile")
         val KITTEN_VOICE = stringPreferencesKey("kitten_voice")
         val SPEED = floatPreferencesKey("speed_mult")
         val EXPRESSIVENESS = stringPreferencesKey("expressiveness")
@@ -61,6 +63,9 @@ class PreferencesRepository(private val context: Context) {
             pocketVoice = prefs[Keys.POCKET_VOICE]?.let { name ->
                 runCatching { PocketVoicePersona.valueOf(name) }.getOrNull()
             } ?: PocketVoicePersona.BRIA,
+            pocketSpeedProfile = prefs[Keys.POCKET_SPEED_PROFILE]?.let { name ->
+                runCatching { PocketSpeedProfile.valueOf(name) }.getOrNull()
+            } ?: PocketSpeedProfile.AUTO,
             kittenVoice = prefs[Keys.KITTEN_VOICE]?.let { name ->
                 runCatching { KittenVoicePersona.valueOf(name) }.getOrNull()
             } ?: KittenVoicePersona.BELLA,
@@ -112,6 +117,10 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setPocketVoice(persona: PocketVoicePersona) {
         context.cadenceDataStore.edit { it[Keys.POCKET_VOICE] = persona.name }
+    }
+
+    suspend fun setPocketSpeedProfile(profile: PocketSpeedProfile) {
+        context.cadenceDataStore.edit { it[Keys.POCKET_SPEED_PROFILE] = profile.name }
     }
 
     suspend fun setKittenVoice(persona: KittenVoicePersona) {
